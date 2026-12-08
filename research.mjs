@@ -2,7 +2,7 @@ const userAgent = 'OAuth-Runway/1.0 (public developer documentation research)';
 const maxBytes = 1_100_000;
 const headers = { 'User-Agent': userAgent, Accept:'text/html, application/xml;q=0.9, text/plain;q=0.8, */*;q=0.5' };
 const oauth = /\boauth\b|oauth2|authorization code|redirect uri|redirect url/i;
-const docPath = /oauth|authenticat|authoriz|app-review|app-verif|marketplace|app-registration/i;
+const docPath = /oauth|authenticat|authoriz|app-review|app-verif|marketplace|app-registration|integration-directory|distribution/i;
 const untrusted = /(^|\.)(reddit\.com|stackoverflow\.com|medium\.com|youtube\.com|githubusercontent\.com|github\.io|gitbook\.io|notion\.site)$/i;
 const blockedSuffix = /\.(?:localhost|local|internal|test|invalid|example|onion|arpa|home|lan)$/i;
 const decode = text => text.replace(/&#(x[0-9a-f]+|\d+);|&(amp|quot|apos|lt|gt|nbsp|rsquo|ndash|mdash);/gi, (full, number, name) => {
@@ -61,17 +61,52 @@ export function outsidePublicV4(value) {
     || (p[0] === 100 && p[1] >= 64 && p[1] <= 127) || (p[0] === 198 && [18,19].includes(p[1]));
 }
 
-async function checkDns(host) {
-  const requests = ['A','AAAA'].map(async type => {
-    const query = '?name=' + host + '&type=' + type;
-    return Promise.any(['https://cloudflare-dns.com/dns-query','https://dns.google/resolve','https://mozilla.cloudflare-dns.com/dns-query'].map(async endpoint=>{
-      const result = await read(endpoint + query,{headers:{accept:'application/dns-json'}});
-      if (!result.text) throw new Error('DNS response unavailable');
-      return JSON.parse(result.text);
-    }));
+async function wireDns(host,type) {
+  const labels = host.split('.');
+  if (labels.some(label=>!label.length || label.length>63)) throw new Error('Invalid host labels');
+  const question = labels.flatMap(label => [label.length, ...Array.from(label,c=>c.charCodeAt(0))]);
+  const message = [0,0,1,0,0,1,0,0,0,0,0,0,...question,0,0,type,0,1];
+  const query = btoa(String.fromCharCode(...message)).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'');
+  const response = await fetch('https://dns.adguard-dns.com/dns-query?dns='+query, {
+    headers:{Accept:'application/dns-message'},redirect:'error',signal:AbortSignal.timeout(5000)
   });
-  const answers = (await Promise.all(requests)).flatMap(x => x.Answer || []);
-  const addresses = answers.filter(a => a.type === 1 || a.type === 28);
+  if (!response.ok) throw new Error('DNS response unavailable');
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  const view = new DataView(bytes.buffer);
+  if (bytes[3] & 15) return [];
+  let position = 12;
+  function skipName() {
+    while (bytes[position] > 0 && bytes[position] < 64) position += bytes[position] + 1;
+    position += (bytes[position] & 192) === 192 ? 2 : 1;
+  }
+  for (let i=0;i<view.getUint16(4);i++) { skipName(); position+=4; }
+  const answers = [];
+  for (let i=0;i<view.getUint16(6);i++){
+    skipName();
+    const answerType = view.getUint16(position);
+    const size = view.getUint16(position+8);
+    position += 10;
+    if (position+size>bytes.length) throw new Error('Incomplete DNS response');
+    if (answerType===1 && size===4) answers.push({type:1,data:bytes.slice(position,position+4).join('.')});
+    if (answerType===28 && size===16) {
+      const parts = Array.from({length:8},(_,n)=>view.getUint16(position+2*n).toString(16));
+      answers.push({type:28,data:parts.join(':')});
+    }
+    position += size;
+  }
+  return answers;
+}
+
+async function checkDns(host) {
+  const requests = [1,28].map(async type => {
+    try { return await wireDns(host,type); }
+    catch {
+      const result = await read('https://dns.google/resolve?name='+host+'&type='+type,{headers:{accept:'application/dns-json'}});
+      if (!result.text) throw new Error('DNS response unavailable');
+      return JSON.parse(result.text).Answer || [];
+    }
+  });
+  const addresses = (await Promise.all(requests)).flat().filter(a => a.type === 1 || a.type === 28);
   return addresses.length && addresses.every(a => a.type === 1 ? !outsidePublicV4(a.data) : /^[23][0-9a-f]{3}:/i.test(a.data));
 }
 
@@ -145,17 +180,19 @@ function docContent(doc) {
   const title = plain(/<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1] || '') || new URL(doc.url).hostname;
   if (/^(page not found|not found|404|just a moment|access denied)|\bpage not found\b/i.test(title)) return null;
   const blocks = Array.from(html.matchAll(/<(h[1-4]|p|li|tr|dt|dd)\b[^>]*>([\s\S]*?)<\/\1>/gi), m => plain(m[2])).filter(s => s.length > 20 && s.length < 1300);
-  if (!oauth.test(title) && blocks.filter(s=>oauth.test(s)).length < 2) return null;
+  const mentions = blocks.filter(s=>oauth.test(s)).length;
+  const launchPage = /integration-directory|marketplace|distribution|publishing/i.test(new URL(doc.url).pathname);
+  if (!oauth.test(title) && mentions < (launchPage ? 1 : 2)) return null;
   const sentences = unique(blocks.flatMap(block => block.split(/(?<=[.!?])\s+(?=[A-Z])/)).filter(s=>s.length >= 35 && s.length <= 300));
   const evidence = [];
   const checks = [
     ['Registration', /(?:create|register|set up|configure|navigate|go to).{0,75}(?:oauth|application|developer settings|integration|client|connection)|(?:developer settings|oauth settings|api settings).{0,75}(?:create|register|new)/i],
     ['Callback and scopes', /redirect (?:uri|url)|callback (?:uri|url)|scope[s]? (?:parameter|define|control|determine|request)/i],
     ['Testing and access', /test (?:user|account|workspace|application|environment)|sandbox|only (?:available|accessible) to|private (?:app|integration)|install.{0,35}workspace/i],
-    ['Review and distribution', /(?:submit|submission|review process|review team|verification process|marketplace|app directory|production approval|app approval|administrator approval|owner approval|admin approval|commercial distribution|external distribution|public distribution|public listing)|(?:make|publish|distribute|share).{0,55}(?:public|other workspaces|external users)|must be (?:approved|reviewed|verified)/i]
+    ['Review and distribution', /(?:review process|review team|verification process|marketplace|app directory|integration directory|production approval|app approval|administrator approval|owner approval|admin approval|commercial distribution|external distribution|public distribution|public listing)|(?:submit|submission).{0,60}(?:for (?:review|approval)|to the directory|to.{0,20}marketplace)|(?:make|publish|distribute|share).{0,55}(?:public|other workspaces|external users)|must be (?:approved|reviewed|verified)/i]
   ];
   for (const [label,rule] of checks) {
-    const candidates = sentences.filter(s=>rule.test(s));
+    const candidates = sentences.filter(s=>rule.test(s) && (label!=='Review and distribution' || !/base url|form submission|query param|http method/i.test(s)));
     const relevance = sentence => {
       if (label === 'Registration') return 7*Number(/^(?:step \d+\W+)?(?:create|register|go to|navigate)/i.test(sentence)) + 4*Number(/\b(?:settings|dashboard|console|register|new)\b/i.test(sentence)) + Number(oauth.test(sentence));
       if (label === 'Callback and scopes') return 5*Number(/(?:add|set|configure|specif|register|match).{0,50}(?:redirect|callback|scope)/i.test(sentence)) + Number(oauth.test(sentence));
@@ -218,6 +255,11 @@ export async function investigate(provider, update, env={}) {
   if (!docs.length) await check(unique(direct).filter(url=>!targeted.includes(url)).slice(0,16));
   const related = unique(docs.flatMap(d=>d.related).filter(l=>brandMatches(new URL(l.url),l.title,provider) && /public|publish|marketplace|directory|register|start|create/i.test(l.url)).map(l=>l.url));
   if (docs.length && related.length) await check(related.filter(url=>!targeted.includes(url) && !docs.some(d=>d.url===url)).slice(0,4));
+  if (docs.length && !docs.some(d=>d.evidence.some(e=>e.label==='Review and distribution'))) {
+    const origin = new URL(docs[0].url).origin;
+    const launchDocs = ['/developers/integration-directory','/docs/publishing'].map(path=>origin+path);
+    await check(launchDocs.filter(url=>!targeted.includes(url) && !related.includes(url)));
+  }
   docs.sort((a,b)=>routeRank(b.url)-routeRank(a.url) || b.evidence.length-a.evidence.length);
   update(docs.length ? 'Extracting evidence from ' + docs.length + ' provider page' + (docs.length===1 ? '.' : 's.') : 'No provider OAuth instructions confirmed. Preparing the next step.');
   return buildGuide(provider,docs.slice(0,4));
@@ -229,7 +271,7 @@ function buildGuide(provider, docs) {
   const get = label=>source.find(e=>e.label===label);
   const registration = source.filter(e=>e.label==='Registration').sort((a,b)=>
     Number(/\b(?:new|register|settings|console)\b/i.test(b.text))-Number(/\b(?:new|register|settings|console)\b/i.test(a.text)))[0];
-  const callback = get('Callback and scopes');
+  const callback = source.find(e=>e.label==='Callback and scopes' && e.text!==registration?.text);
   const test = get('Testing and access');
   const review = get('Review and distribution');
   const timing = get('Provider timing mention');
@@ -246,7 +288,7 @@ function buildGuide(provider, docs) {
       packet:'Provider support request covering OAuth client registration, test and production access, scope availability, and review expectations.'};
   }
   const getStep = (title,e,fallback,owner='You') => ({title,detail:e?.text || fallback,source:e?.source,owner});
-  return {id:'live', name,domain:new URL(primary.url).hostname,category:'Live research',level:review ? 'Review terms found' : 'Setup docs found',tone:'amber',
+  return {id:'live', name,domain:new URL(primary.url).hostname,category:'Live research',level:review ? 'Distribution guidance found' : 'Setup docs found',tone:'amber',
     time:'Estimate after first test',wait:timing ? 'Timing mentioned in docs' : 'Provider wait unverified',managed:null,
     summary:'The agent found provider OAuth documentation and extracted the setup and launch evidence below. Confirm that the instructions apply to the customer account type you plan to support.',
     next:registration ? 'Open the registration source and follow the provider’s instructions to create a test client.' : 'Open the provider OAuth docs and locate the client registration screen before estimating the launch.',
@@ -254,10 +296,10 @@ function buildGuide(provider, docs) {
     evidence:'The agent retrieved and read public provider pages during this run. Evidence excerpts are machine-selected. Signed-in registration, consent, and approval were not tested.',date:now,
     sources:docs.map(d=>({title:d.title,url:d.url})), snippets:source,
     paths:[{name:'First connection',wait:'Time depends on account access and callback readiness',detail:test?.text || 'Confirm the provider’s sandbox or pilot account options.'},
-      {name:'External launch',wait:timing?.text || 'Review timing remains unverified',detail:review?.text || 'Confirm whether public distribution requires provider review or customer administrator approval.'}],
+      {name:'External launch',wait:timing?.text || 'Review timing remains unverified',detail:review ? review.text+' Check whether this applies to direct installs, directory listing, or both.' : 'Confirm whether public distribution requires provider review or customer administrator approval.'}],
     steps:[
       getStep('Register a test client',registration,'Find the provider registration console from the OAuth docs and confirm your account is eligible.'),
-      getStep('Configure the callback and minimum scopes',callback && {...callback,text:callback.text+' Compare each requested permission to the action your agent needs.'},'Use the exact callback from your auth configuration and request permissions for one action.','Agent can draft'),
+      getStep('Configure the callback and minimum scopes',callback && {...callback,text:callback.text.replace(/[.!?]?$/,'.')+' Compare each requested permission to the action your agent needs.'},'Use the exact callback from your auth configuration and request permissions for one action.','Agent can draft'),
       {title:'Test one real action',detail:'Connect a test user with sample data. Confirm the connection is active and the intended API call succeeds under the minimum permissions.',owner:'You'},
       getStep('Confirm the external launch gate',review,'Ask provider support whether an external client needs production review, and whether customers can install it without an administrator.','Agent can draft')
     ],

@@ -33,4 +33,10 @@ Checked on December 8, 2026. Three research agents independently worked through 
 | Gmail | Following the Google Cloud consent link redirected to Google sign-in. Scope classes and review estimates were checked in Google docs. | Send-only and inbox access have different paths. Show 7-day test authorizations and size the public review against the feature. [Scopes](https://developers.google.com/workspace/gmail/api/auth/scopes) · [OAuth states](https://developers.google.com/identity/protocols/oauth2/production-readiness/overview) · [Timing](https://support.google.com/cloud/answer/13463817) |
 | Composio | Current docs describe both default and explicitly configured callback versions. | Copy the exact URI from the current auth configuration. The dashboard test connection and a connection for a real application user serve different purposes. [Custom setup](https://docs.composio.dev/docs/auth-configuration/custom-auth-configs) · [Dashboard handoff](https://docs.composio.dev/kb/guide/dashboard-auth-configs-navigation) |
 
+## Demo checks
+
+- Searched for Linear by name and Notion by documentation URL. Both produced new guides with provider citations. Linear’s user-consent language initially triggered a review match. The extraction rules now look for distribution, submission, or review language and leave the wait open without a supporting passage.
+- An invented provider produced a guide marked Needs verification. A non-public URL was rejected.
+- In headless Chrome, exercised the launch-path tabs, checklist persistence, live form, snapshot reload, and Markdown download control. Both the library and guide fit a 390 px viewport.
+
 No signed-in apps, live OAuth grants, or provider approvals were created. Generated results depend on accessible, server-rendered public docs and may omit conditions or cross-domain sources. Name collisions can require the exact developer docs URL. Unverified timing is left open. Generated link snapshots can be long. Share the Markdown where link-length limits apply.
